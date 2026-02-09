@@ -1,6 +1,7 @@
 import logging
 import os
 import requests
+import random
 
 from dotenv import load_dotenv
 from telebot import TeleBot, types
@@ -10,9 +11,16 @@ from zoneinfo import ZoneInfo
 from typing import Any, Dict
 load_dotenv()
 
-secret_token = os.getenv('TOKEN')
+secret_token = os.getenv('TELEGRAM_BOT_TOKEN')
+access_key = os.getenv('YANDEX_W_API_KEY')
+
+if not secret_token:
+    raise RuntimeError("TELEGRAM_BOT_TOKEN не задан")
+
+if not access_key:
+    raise RuntimeError("YANDEX_W_API_KEY не задан")
+
 bot = TeleBot(token=secret_token)
-access_key = os.getenv('KEY')
 
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -20,12 +28,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-headers = {
-    'X-Yandex-Weather-Key': access_key
-}
-
-LAT = 55.7558
-LON = 37.6176
+BASE_URL = "https://api.weather.yandex.ru/v2"
+ENDPOINT = "/forecast"
+LAT_MSK = 55.7558
+LON_MSK = 37.6176
 
 WEATHER_CODES = {
     "clear": "ясно",
@@ -57,6 +63,9 @@ def format_time(s: str) -> str:
     Возвращает:
         str: Время в формате "HH:MM" по Московскому времени.
     """
+    if not s:
+        logger.error("Ошибка при конвертации даты")
+        return "N/A"
     dt = datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")
     dt = dt.replace(tzinfo=timezone.utc)
     dt = dt.astimezone(ZoneInfo("Europe/Moscow"))
@@ -70,12 +79,24 @@ def get_weather() -> Dict[str, Any]:
     Возвращает:
         Dict[str, Any]: Словарь с прогнозом погоды, как JSON-ответ API.
     """
-    url = f"https://api.weather.yandex.ru/v2/forecast?lat={LAT}&lon={LON}&hours=true"
+    url = f"{BASE_URL}{ENDPOINT}"
+    params = {
+        "lat": LAT_MSK,
+        "lon": LON_MSK,
+        "hours": "true",
+        "lang": "ru_RU"
+    }
+
+    headers = {
+        'X-Yandex-Weather-Key': access_key
+    }
     try:
-        response = requests.get(url, headers=headers, timeout=10)
+        response = requests.get(url, headers=headers, params=params, timeout=10)
         response.raise_for_status()
+
         logger.info("Данные погоды успешно получены")
         return response.json()
+
     except requests.RequestException as e:
         logger.error(f"Ошибка при получении погоды: {e}")
         return {}
@@ -125,6 +146,10 @@ def right_now(message: types.Message) -> None:
     logger.info(f"Команда /now вызвана пользователем {message.chat.id}")
 
     data = get_weather()
+    if not data:
+        logger.error("Ошибка при получении данных погоды")
+        bot.send_message(message.chat.id, "Не удалось получить данные погоды")
+        return
     fact = data.get('fact', {})
     obs_time = format_time(data.get('now_dt', ''))
 
@@ -162,7 +187,7 @@ def forecast(message: types.Message) -> None:
             types.KeyboardButton('/forecast 24'),
         )
         keyboard.row(
-            types.KeyboardButton('Главное меню'),
+            types.KeyboardButton('/menu'),
         )
 
         bot.send_message(
@@ -172,22 +197,34 @@ def forecast(message: types.Message) -> None:
         )
         return
 
-    hours_count = int(args[1])
+    try:
+        hours_count = int(args[1])
+    except (IndexError, ValueError):
+        bot.send_message(message.chat.id, "Укажи количество часов: 6, 12 или 24")
+        return
+
+    if hours_count not in (6, 12, 24):
+        bot.send_message(message.chat.id, "Доступны только значения: 6, 12 или 24")
+        return
 
     data = get_weather()
+    forecasts = data.get('forecasts')
+    if not forecasts:
+        logger.warning("Ошибка при получении запроса к апи")
+        bot.send_message(message.chat.id, "Прогноз сейчас недоступен")
+        return
+
     lines = [f"Почасовой прогноз на {hours_count} часов:\n"]
-
     now_utc = datetime.now(timezone.utc)
-
     count = 0
 
-    for forecast in data['forecasts'][:2]:
-        date_str = forecast['date']
+    for forecast in forecasts[:2]:
+        date_str = forecast.get('date')
+        if not date_str:
+            continue
 
         for h in forecast['hours']:
             time_full = f"{date_str}T{str(h['hour']).zfill(2)}:00:00Z"
-
-            time_str = format_time(time_full)
 
             dt_utc = datetime.strptime(
                 time_full[:19], "%Y-%m-%dT%H:%M:%S"
@@ -197,7 +234,7 @@ def forecast(message: types.Message) -> None:
                 continue
 
             lines.append(
-                f"{time_str} — "
+                f"{format_time(time_full)} — "
                 f"{h['temp']}°C, "
                 f"{h.get('prec_prob', 0)}%, "
                 f"{h.get('prec_mm', 0)} мм, "
@@ -222,25 +259,33 @@ def rain(message: types.Message) -> None:
     logger.info(f"Команда /rain вызвана пользователем {message.chat.id}")
 
     data = get_weather()
-    hours = data.get('forecasts', [{}])[0].get('hours', [])[:6]
+    forecasts = data.get('forecasts')
+    if not forecasts:
+        logger.error(f"Ошибка при получении прогноза")
+        bot.send_message(message.chat.id, "Прогноз сейчас недоступен")
+        return
+
+    hours = forecasts[0].get('hours', [])[:6]
+    date = forecasts[0].get('date')
 
     rain_hour = None
     for h in hours:
         if h.get('prec_mm', 0) > 0 or h.get('prec_prob', 0) >= 50:
-            rain_hour = format_time(f"{data['forecasts'][0]['date']}T{int(h['hour']):02d}:00:00Z")
+            if date:
+                rain_hour = format_time(f"{date}T{int(h['hour']):02d}:00:00Z")
             break
 
     if rain_hour is None:
-        text = "В ближайшие 6 часов дождя не ожидается"
+        text = f"В ближайшие 6 часов дождя не ожидается, вероятность: {h.get('prec_prob', 0)}%"
         logger.info(f"Дождя не ожидается для пользователя {message.chat.id}")
     else:
-        text = f"Да, в ближайшие 6 часов ожидаются осадки\nБлижайшие - около {rain_hour}"
+        text = f"Да, в ближайшие 6 часов ожидаются осадки\nБлижайшие - около {rain_hour}, вероятность: {h.get('prec_prob', 0)}%"
         logger.info(f"Дождь ожидается в {rain_hour} для пользователя {message.chat.id}")
 
     bot.send_message(message.chat.id, text)
 
 
-@bot.message_handler(func=lambda message: message.text == "Главное меню")
+@bot.message_handler(commands=['menu'])
 def main_menu(message: types.Message) -> None:
     """
     Отображает главное меню с кнопками команд.
@@ -272,8 +317,16 @@ def say_hi(message: types.Message) -> None:
         message (types.Message): Сообщение пользователя.
     """
     if 'бж' in message.text.lower():
-        bot.send_message(message.chat.id, text='бжжжжжжж')
-        logger.info(f"Отправлен ответ 'бжжжжжжж' пользователю {message.chat.id}")
+        count = random.randint(3, 15)
+        bot.send_message(message.chat.id, 'б' + 'ж' * count)
+        return
+
+    bot.send_message(
+        message.chat.id,
+        "Неопознанная команда\n"
+        "Посмотреть актуальный список команд — /start"
+    )
+
 
 
 if __name__ == '__main__':
